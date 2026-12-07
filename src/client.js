@@ -18,7 +18,12 @@ window.__ModuleLoader__.load({
     const NS = 'dshGitAssistant'
     const ID = 'dsh-git-assistant'
     const STORAGE_REPOSITORY = 'dsh-git-assistant:repository'
-    const POLL_MS = 5000
+    /**
+     * Status refresh is event-driven: the host's SSE stream reports real refs and worktree-file
+     * changes, so this interval is only the self-healing fallback — it catches dropped events
+     * after sleep or watcher limits, not the primary source of freshness.
+     */
+    const POLL_MS = 30000
     const SHARED_STATE = new Map()
     const SHARED_LISTENERS = new Set()
 

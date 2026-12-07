@@ -784,6 +784,89 @@ function ensureIssueWatcher() {
   issueWatcher.unref?.()
 }
 
+/* ── worktree activity watchers ──────────────────────────────────────── */
+
+/**
+ * Shared per-checkout file watchers backing the SSE 'change' stream: a recursive watch over
+ * the worktree plus its `.git/index`. They make refresh event-driven — an idle checkout costs
+ * zero requests. Two gates keep them from feeding on themselves:
+ *
+ * 1. Read-noise gate: macOS reports plain READS as change events, and our own `git status`
+ *    reads worktree files. Each batch first stats the reported file: reads leave mtime and
+ *    size untouched, so an identical stat is dropped before any git command runs.
+ * 2. Status gate: a batch that survives the first gate runs one `git status` and emits only
+ *    when its result actually differs from the previous one.
+ */
+const worktreeWatchers = new Map()
+
+function acquireWorktreeWatcher(repoPath, emit) {
+  const key = canonicalPath(repoPath)
+  let entry = worktreeWatchers.get(key)
+  if (entry) {
+    entry.refCount += 1
+    entry.emitters.add(emit)
+    return () => releaseWorktreeWatcher(key, emit)
+  }
+  entry = {
+    refCount: 1,
+    emitters: new Set([emit]),
+    watchers: [],
+    timer: null,
+    dirty: false,
+    stats: new Map(),
+    lastStatusKey: '',
+  }
+  worktreeWatchers.set(key, entry)
+  const gitDir = gitDirOf(repoPath)
+  const targets = [{ path: repoPath, recursive: true }, { path: join(gitDir, 'index'), recursive: false }]
+  const onChange = (target) => (kind, file) => {
+    const relative = String(file ?? '')
+    if (relative.startsWith('.git')) return
+    let stat = null
+    try { stat = statSync(join(target, relative)) } catch { /* vanished between event and stat */ }
+    const statKey = stat ? `${stat.mtimeMs}:${stat.size}` : 'gone'
+    const fileKey = `${target}/${relative}`
+    if (entry.stats.has(fileKey) && entry.stats.get(fileKey) === statKey) return // pure read
+    entry.stats.set(fileKey, statKey)
+    entry.dirty = true
+    if (entry.timer) return
+    entry.timer = setTimeout(() => { entry.timer = null; entry.flush() }, 700)
+  }
+  for (const item of targets) {
+    try {
+      if (!existsSync(item.path)) continue
+      const isDirectory = statSync(item.path).isDirectory()
+      const watcher = watch(item.path, { recursive: item.recursive }, onChange(item.path))
+      watcher.on?.('error', () => { /* the fallback poll self-heals */ })
+      entry.watchers.push(watcher)
+    } catch { /* watcher optional */ }
+  }
+  entry.flush = async () => {
+    if (!entry.dirty) return
+    entry.dirty = false
+    try {
+      const status = await statusOf(repoPath)
+      const statusKey = JSON.stringify([status.branch, status.ahead, status.behind,
+        status.staged, status.unstaged, status.untracked, status.conflicted])
+      if (statusKey === entry.lastStatusKey) return
+      entry.lastStatusKey = statusKey
+      for (const emitter of entry.emitters) emitter()
+    } catch { /* not a checkout (any more): the ref watcher or poll still covers it */ }
+  }
+  return () => releaseWorktreeWatcher(key, emit)
+}
+
+function releaseWorktreeWatcher(key, emit) {
+  const entry = worktreeWatchers.get(key)
+  if (!entry) return
+  entry.emitters.delete(emit)
+  entry.refCount -= 1
+  if (entry.refCount > 0) return
+  if (entry.timer) { clearTimeout(entry.timer); entry.timer = null }
+  for (const watcher of entry.watchers) { try { watcher.close() } catch { /* ignore */ } }
+  worktreeWatchers.delete(key)
+}
+
 function streamRepoEvents(target, req, res) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -797,9 +880,17 @@ function streamRepoEvents(target, req, res) {
   let debounceTimer = null
   let closed = false
   let heartbeat = null
+  const emitChange = () => {
+    if (closed) return
+    try {
+      res.write(`event: change\ndata: ${JSON.stringify({ path: target.path })}\n\n`)
+    } catch { cleanup() }
+  }
+  const releaseWorktree = acquireWorktreeWatcher(target.path, emitChange)
   const cleanup = () => {
     if (closed) return
     closed = true
+    releaseWorktree()
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null }
     if (heartbeat) { clearInterval(heartbeat); heartbeat = null }
     for (const watcher of watched) { try { watcher.close() } catch { /* ignore */ } }
