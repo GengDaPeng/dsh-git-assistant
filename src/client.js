@@ -780,10 +780,18 @@ window.__ModuleLoader__.load({
       const [version, setVersion] = useState(0)
       const path = repository?.path
       const active = selection?.kind === 'diff' || selection?.kind === 'commit-diff'
+      const requestedKey = active ? `${path}|${selection?.kind}|${selection?.path}|${selection?.staged ? 1 : 0}|${selection?.hash ?? ''}` : ''
+      const requestedRef = useRef(requestedKey)
       useEffect(() => {
-        if (!path || !active) { setState({ phase: 'idle', data: null, error: null }); return undefined }
+        if (!path || !active) { requestedRef.current = requestedKey; setState({ phase: 'idle', data: null, error: null }); return undefined }
         let live = true
-        setState({ phase: 'loading', data: null, error: null })
+        // Keep the previous diff on background refreshes (same file): a silent revalidate never
+        // flashes a loading state over content the user is reading. Only a new file resets it.
+        const isRefresh = requestedRef.current === requestedKey
+        requestedRef.current = requestedKey
+        setState(previous => isRefresh && previous.data
+          ? { ...previous, phase: 'ready' }
+          : { phase: 'loading', data: null, error: null })
         const request = selection?.kind === 'commit-diff'
           ? api('/commit-diff', { path, hash: selection.hash, file: selection.path })
           : api('/diff', { path, file: selection.path, staged: selection.staged ? '1' : '0' })

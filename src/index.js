@@ -805,11 +805,43 @@ function streamRepoEvents(target, req, res) {
     for (const watcher of watched) { try { watcher.close() } catch { /* ignore */ } }
     watched.length = 0
   }
+  // macOS fs.watch reports plain READS of these files as change events, and the host's own
+  // status/branch polling reads them — an unguarded emit would echo back as a client refetch,
+  // which reads again, in a self-sustaining ~1Hz loop. So every debounced event must first pass
+  // a signature check: reads do not move mtime or size, only real ref updates (commit, checkout,
+  // fetch, gc) do. The 5s client polling remains as the unconditional fallback.
+  const refState = () => {
+    let signature = ''
+    const addPath = (target, depth) => {
+      let stat
+      try { stat = statSync(target) } catch { return }
+      if (stat.isDirectory()) {
+        if (depth > 4) return
+        let entries = []
+        try { entries = readdirSync(target, { withFileTypes: true }) } catch { return }
+        for (const entry of entries) addPath(join(target, entry.name), depth + 1)
+        return
+      }
+      signature += `${target}:${stat.mtimeMs}:${stat.size};`
+    }
+    addPath(join(gitDir, 'HEAD'), 0)
+    addPath(join(gitDir, 'refs'), 0)
+    addPath(join(gitDir, 'logs', 'refs'), 0)
+    addPath(join(gitDir, 'ORIG_HEAD'), 0)
+    addPath(join(gitDir, 'MERGE_HEAD'), 0)
+    return signature
+  }
+  let lastSignature = refState()
   const send = () => {
     if (closed || debounceTimer) return
     debounceTimer = setTimeout(() => {
       debounceTimer = null
       if (closed) return
+      // Suppress watch noise that did not actually change any ref: a pure read leaves
+      // mtime and size untouched, so an identical signature means nothing real happened.
+      const signature = refState()
+      if (signature === lastSignature) return
+      lastSignature = signature
       try {
         res.write(`event: change\ndata: ${JSON.stringify({ path: target.path })}\n\n`)
       } catch { cleanup() }
@@ -818,10 +850,11 @@ function streamRepoEvents(target, req, res) {
   // Do not watch .git/index: `git status` can refresh it, which would echo back as a change
   // event and make the client re-read status/diffs in a loop. Index changes are still picked
   // up by the 5s status fallback, and staging from the UI refreshes explicitly.
+  // packed-refs and FETCH_HEAD are also watched only through the signature above: our own
+  // polling reads them on every /branches call, and reads fire events on macOS.
   const targets = [
-    join(gitDir, 'HEAD'), join(gitDir, 'packed-refs'),
-    join(gitDir, 'FETCH_HEAD'), join(gitDir, 'ORIG_HEAD'), join(gitDir, 'MERGE_HEAD'),
-    join(gitDir, 'refs'), join(gitDir, 'logs', 'refs'),
+    join(gitDir, 'HEAD'), join(gitDir, 'refs'), join(gitDir, 'logs', 'refs'),
+    join(gitDir, 'ORIG_HEAD'), join(gitDir, 'MERGE_HEAD'), join(gitDir, 'packed-refs'),
   ]
   for (const targetPath of targets) {
     try {
